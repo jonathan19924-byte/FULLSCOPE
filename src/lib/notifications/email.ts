@@ -114,6 +114,23 @@ export async function sendMissedRunAlertEmail(params: {
   await sendResendEmail("⚠️ FullScope: daily pipeline missed its run", html);
 }
 
+/** The pipeline ran but failed. Sent by the first failing run, then once a
+ * day by /api/cron/check-pipeline-health for as long as it stays broken. */
+export async function sendPipelineFailureEmail(detail: string): Promise<void> {
+  const fix = /credit balance is too low/i.test(detail)
+    ? `<p>The Anthropic API account is out of credit. <a href="https://platform.claude.com">Add credit in the Claude Console</a> and the next run will pick up again.</p>`
+    : `<p>See the latest run in <a href="https://github.com/jonathan19924-byte/FULLSCOPE/actions">GitHub Actions</a> for the full log.</p>`;
+
+  const html = `
+    <h2>⚠️ FullScope: the story pipeline is failing</h2>
+    <p>No new stories will appear until this is fixed.</p>
+    ${fix}
+    <p><code>${escapeHtml(detail.slice(0, 1000))}</code></p>
+  `.trim();
+
+  await sendResendEmail("⚠️ FullScope: story pipeline is failing", html);
+}
+
 /** Fired by the new-signup Postgres trigger (via the /api/webhooks/new-signup
  * route) the moment someone creates an account — every profile row starts
  * 'pending', so this is the heads-up to go approve or reject them from the

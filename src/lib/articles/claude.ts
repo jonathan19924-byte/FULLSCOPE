@@ -1,13 +1,42 @@
 const CLAUDE_MODEL = "claude-sonnet-5";
 
 /**
+ * Every Claude call will keep failing until a human fixes something: no
+ * credit left, a revoked/missing key, a retired model. Distinct from a
+ * one-off failure (rate limit, overload, malformed JSON), which callers
+ * rightly swallow and move past. Best-effort catch blocks in the pipeline
+ * must rethrow this one (see rethrowIfClaudeUnavailable): swallowing it is
+ * how an empty credit balance on 2026-09-01 looked like "success, 0
+ * articles" on every run for almost two months.
+ */
+export class ClaudeUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClaudeUnavailableError";
+  }
+}
+
+export function rethrowIfClaudeUnavailable(err: unknown): void {
+  if (err instanceof ClaudeUnavailableError) throw err;
+}
+
+/** An empty balance comes back as a plain 400 invalid_request_error, not a
+ * dedicated status, so it can only be told apart by its message. */
+async function toClaudeError(res: Response): Promise<Error> {
+  const text = await res.text().catch(() => "");
+  const message = `Claude API error ${res.status}: ${text.slice(0, 500)}`;
+  const needsHuman = [401, 402, 403, 404].includes(res.status) || /credit balance is too low/i.test(text);
+  return needsHuman ? new ClaudeUnavailableError(message) : new Error(message);
+}
+
+/**
  * "claude-sonnet-4-6" (as originally specified) isn't a real/current model
  * id — using claude-sonnet-5, the current mid-tier model, instead.
  */
 export async function callClaude(prompt: string, maxTokens: number): Promise<string> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
-    throw new Error("Missing ANTHROPIC_API_KEY — set it in .env.local (see .env.local.example).");
+    throw new ClaudeUnavailableError("Missing ANTHROPIC_API_KEY — set it in .env.local (see .env.local.example).");
   }
 
   const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -28,10 +57,7 @@ export async function callClaude(prompt: string, maxTokens: number): Promise<str
     }),
   });
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Claude API error ${res.status}: ${text.slice(0, 500)}`);
-  }
+  if (!res.ok) throw await toClaudeError(res);
 
   const data = (await res.json()) as { content?: { type: string; text?: string }[] };
   const text = data.content?.find((block) => block.type === "text")?.text;
@@ -59,7 +85,7 @@ export async function callClaudeVision(
 ): Promise<string> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
-    throw new Error("Missing ANTHROPIC_API_KEY — set it in .env.local (see .env.local.example).");
+    throw new ClaudeUnavailableError("Missing ANTHROPIC_API_KEY — set it in .env.local (see .env.local.example).");
   }
 
   const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -85,10 +111,7 @@ export async function callClaudeVision(
     }),
   });
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Claude API error ${res.status}: ${text.slice(0, 500)}`);
-  }
+  if (!res.ok) throw await toClaudeError(res);
 
   const data = (await res.json()) as { content?: { type: string; text?: string }[] };
   const text = data.content?.find((block) => block.type === "text")?.text;

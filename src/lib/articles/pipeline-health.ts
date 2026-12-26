@@ -35,8 +35,30 @@ export async function recordPipelineHeartbeat(status: "success" | "error", detai
   }
 }
 
+export interface PipelineRun {
+  ran_at: string;
+  status: "success" | "error";
+  detail: string | null;
+}
+
+export async function getLastPipelineRun(): Promise<PipelineRun | null> {
+  const { data, error } = await createHealthClient()
+    .from("pipeline_runs")
+    .select("ran_at, status, detail")
+    .eq("job", "process-articles")
+    .order("ran_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw new Error(`Error reading pipeline_runs: ${error.message}`);
+  return data as PipelineRun | null;
+}
+
 export interface PipelineHealthStatus {
   healthy: boolean;
+  /** Set when the pipeline is running on time but its latest run failed.
+   * Re-triggering won't help with that, unlike a missed run. */
+  lastRunError: string | null;
   lastRunAt: string | null;
   hoursSinceLastRun: number | null;
 }
@@ -49,24 +71,18 @@ export interface PipelineHealthStatus {
 const STALE_THRESHOLD_HOURS = 20;
 
 export async function checkPipelineHealth(): Promise<PipelineHealthStatus> {
-  const supabase = createHealthClient();
-  const { data, error } = await supabase
-    .from("pipeline_runs")
-    .select("ran_at")
-    .eq("job", "process-articles")
-    .order("ran_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (error) throw new Error(`Error reading pipeline_runs: ${error.message}`);
+  const data = await getLastPipelineRun();
 
   if (!data) {
-    return { healthy: false, lastRunAt: null, hoursSinceLastRun: null };
+    return { healthy: false, lastRunError: null, lastRunAt: null, hoursSinceLastRun: null };
   }
 
   const hoursSinceLastRun = (Date.now() - new Date(data.ran_at).getTime()) / (1000 * 60 * 60);
+  const ranRecently = hoursSinceLastRun <= STALE_THRESHOLD_HOURS;
+  const lastRunError = ranRecently && data.status === "error" ? (data.detail ?? "unknown error") : null;
   return {
-    healthy: hoursSinceLastRun <= STALE_THRESHOLD_HOURS,
+    healthy: ranRecently && lastRunError === null,
+    lastRunError,
     lastRunAt: data.ran_at,
     hoursSinceLastRun,
   };

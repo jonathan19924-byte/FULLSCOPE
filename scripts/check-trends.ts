@@ -37,6 +37,10 @@ async function main() {
   console.log(
     `Trends: checked ${trendResult.storiesChecked} stories, updated ${trendResult.storiesUpdated}, ${trendResult.errors} errors.`,
   );
+
+  // Turns the GitHub Actions run red instead of reporting a false success.
+  const errors = moderationResult.errors + commentModerationResult.errors + trendResult.errors;
+  if (errors > 0) throw new Error(`${errors} error(s) during moderation/trend checks, see log above`);
 }
 
 main()

@@ -1,10 +1,10 @@
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
-import { callClaude, parseClaudeJson } from "./claude";
+import { ClaudeUnavailableError, callClaude, parseClaudeJson, rethrowIfClaudeUnavailable } from "./claude";
 import { findStoryImage } from "./pexels";
 import { fetchEntityContext, type EntitySummary } from "./wikipedia";
 import { embedText, embedTexts, embedQuery, toPgVectorLiteral } from "./voyage";
-import { sendPipelineSummaryEmail } from "../notifications/email";
-import { recordPipelineHeartbeat } from "./pipeline-health";
+import { sendPipelineFailureEmail, sendPipelineSummaryEmail } from "../notifications/email";
+import { getLastPipelineRun, recordPipelineHeartbeat } from "./pipeline-health";
 import { logStoryUpdate } from "./story-updates";
 import { LOCALE } from "../locale";
 import { ACTIVE_FEEDS } from "../rss/fetch-rss";
@@ -84,6 +84,14 @@ const MAX_CLUSTERS_PER_RUN = 10;
  * same way the old global cap did. Whatever doesn't fit stays unprocessed
  * and rolls into the next run, same as before. */
 const MAX_ARTICLES_PER_SOURCE_PER_PASS = 10;
+
+/** Articles published longer ago than this never become stories. Without a
+ * limit, any source with fewer than MAX_ARTICLES_PER_SOURCE_PER_PASS fresh
+ * articles tops up its slots from the backlog, so after an outage weeks-old
+ * news would be published as if it were new (84K articles were waiting after
+ * the 2026-09-01 credit outage). Three days leaves room for a weekend-long
+ * outage. Older rows are only ignored, not changed or deleted. */
+const MAX_ARTICLE_AGE_HOURS = 72;
 
 interface RawArticleRow {
   id: string;
@@ -641,6 +649,7 @@ async function findRelatedStory(
 
     return { candidate, newDevelopment: parsed.new_development };
   } catch (err) {
+    rethrowIfClaudeUnavailable(err);
     console.error(`Error checking related stories for "${clusterTopic}":`, describeError(err));
     return null;
   }
@@ -793,6 +802,7 @@ async function dedupeStories(
     const raw = await callClaude(buildDedupPrompt(allStories), 1500);
     parsed = parseClaudeJson<DedupResponse>(raw);
   } catch (err) {
+    rethrowIfClaudeUnavailable(err);
     console.error("Error checking for duplicate stories:", describeError(err));
     return { mergedCount: 0, removed: [] };
   }
@@ -854,6 +864,7 @@ Summary: ${summary}`;
     const cleaned = raw.trim().replace(/^["']|["']$/g, "");
     return cleaned || null;
   } catch (err) {
+    rethrowIfClaudeUnavailable(err);
     console.error("Error deriving image keywords:", describeError(err));
     return null;
   }
@@ -989,7 +1000,12 @@ export async function processArticles(): Promise<ProcessArticlesResult> {
     );
     return result;
   } catch (err) {
-    await recordPipelineHeartbeat("error", describeError(err));
+    const detail = describeError(err);
+    // Email on the first failure only. If it stays broken, the daily health
+    // check sends one reminder a day, rather than one per 3-hourly run.
+    const previousRun = await getLastPipelineRun().catch(() => null);
+    await recordPipelineHeartbeat("error", detail);
+    if (previousRun?.status !== "error") await sendPipelineFailureEmail(detail);
     throw err;
   }
 }
@@ -1002,6 +1018,7 @@ export async function processArticles(): Promise<ProcessArticlesResult> {
  * source's query failing is logged and treated as "no articles from that
  * source this run" rather than failing the whole fetch. */
 async function fetchUnprocessedArticles(supabase: SupabaseAdmin): Promise<RawArticleRow[]> {
+  const cutoff = new Date(Date.now() - MAX_ARTICLE_AGE_HOURS * 60 * 60 * 1000).toISOString();
   const bySource = await Promise.all(
     ACTIVE_SOURCE_NAMES.map(async (sourceName) => {
       const { data, error } = await supabase
@@ -1009,6 +1026,8 @@ async function fetchUnprocessedArticles(supabase: SupabaseAdmin): Promise<RawArt
         .select("id, source_name, source_lean, title, description, published_at")
         .eq("processed", false)
         .eq("source_name", sourceName)
+        // fetched_at stands in for the few feeds that give no publish date.
+        .or(`published_at.gte.${cutoff},and(published_at.is.null,fetched_at.gte.${cutoff})`)
         .order("published_at", { ascending: false })
         .limit(MAX_ARTICLES_PER_SOURCE_PER_PASS);
 
@@ -1044,6 +1063,7 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
 
   let processedCount = 0;
   let newStoryCount = 0;
+  const generationErrors: string[] = [];
   const addedStories: { title: string; category: string }[] = [];
   const updatedStories: { title: string; note: string }[] = [];
   const removedStories: { title: string }[] = [];
@@ -1117,7 +1137,9 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
           })
           .slice(0, MAX_CLUSTERS_PER_RUN);
       } catch (err) {
+        rethrowIfClaudeUnavailable(err);
         console.error("Error clustering articles:", describeError(err));
+        generationErrors.push(`clustering: ${describeError(err)}`);
       }
 
       // Tag topic_cluster on member rows immediately (Phase A step 5)
@@ -1234,6 +1256,7 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
               if (revision.what_happened) finalWhatHappened = revision.what_happened;
             }
           } catch (err) {
+            rethrowIfClaudeUnavailable(err);
             console.error(
               `Error adding Wikipedia background for "${story.title}":`,
               describeError(err),
@@ -1329,10 +1352,18 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
               `Error generating posts for "${story.title}" — story kept, posts skipped:`,
               describeError(postErr),
             );
+            // The story itself is saved, so its articles are used up even
+            // though the run stops here.
+            if (postErr instanceof ClaudeUnavailableError) await markClusterProcessed(supabase, clusterArticles);
+            rethrowIfClaudeUnavailable(postErr);
           }
 
           await markClusterProcessed(supabase, clusterArticles);
         } catch (err) {
+          // Rethrown before markClusterProcessed, so these articles are
+          // retried once Claude is reachable again instead of being lost.
+          rethrowIfClaudeUnavailable(err);
+          generationErrors.push(`story "${cluster.topic_name}": ${describeError(err)}`);
           console.error(`Error generating story for cluster "${cluster.topic_name}":`, describeError(err));
           await markClusterProcessed(supabase, clusterArticles);
           continue;
@@ -1365,6 +1396,12 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
       removed: removedStories,
       totalStories,
     });
+  }
+
+  // Checked last so dedup and photo backfill still ran. One bad cluster among
+  // several good ones is normal; producing nothing at all is a failed run.
+  if (generationErrors.length > 0 && newStoryCount === 0 && updatedStories.length === 0) {
+    throw new Error(`No stories produced, ${generationErrors.length} error(s): ${generationErrors.join("; ")}`);
   }
 
   return {

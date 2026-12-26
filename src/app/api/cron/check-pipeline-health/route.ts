@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { checkPipelineHealth } from "@/lib/articles/pipeline-health";
-import { sendMissedRunAlertEmail } from "@/lib/notifications/email";
+import { sendMissedRunAlertEmail, sendPipelineFailureEmail } from "@/lib/notifications/email";
 import { triggerProcessArticlesWorkflow } from "@/lib/github/trigger-workflow";
 
 export const dynamic = "force-dynamic";
@@ -31,6 +31,12 @@ export async function GET(request: NextRequest) {
   }
 
   const status = await checkPipelineHealth();
+
+  if (status.lastRunError) {
+    // It ran, it just failed. The schedule is fine, so don't re-trigger.
+    await sendPipelineFailureEmail(status.lastRunError);
+    return NextResponse.json(status);
+  }
 
   if (!status.healthy) {
     const retry = await triggerProcessArticlesWorkflow();

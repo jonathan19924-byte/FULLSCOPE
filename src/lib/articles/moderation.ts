@@ -1,5 +1,5 @@
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
-import { callClaude, parseClaudeJson } from "./claude";
+import { callClaude, parseClaudeJson, rethrowIfClaudeUnavailable } from "./claude";
 import { sendModerationAlertEmail } from "../notifications/email";
 
 function createClient() {
@@ -134,6 +134,7 @@ async function moderateTable(
       checked += batch.length;
       flagged += flaggedIds.length;
     } catch (err) {
+      rethrowIfClaudeUnavailable(err);
       console.error(`Error moderating ${kind} batch:`, describeError(err));
       errors++;
     }

@@ -1,5 +1,5 @@
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
-import { callClaude, parseClaudeJson } from "./claude";
+import { callClaude, parseClaudeJson, rethrowIfClaudeUnavailable } from "./claude";
 import { logStoryUpdate } from "./story-updates";
 import { createNotification } from "../notifications/create-notification";
 
@@ -166,6 +166,8 @@ export async function checkStoryTrends(): Promise<TrendCheckResult> {
         }
       }
     } catch (err) {
+      // Before last_trend_check_at is stamped below, so it gets re-checked.
+      rethrowIfClaudeUnavailable(err);
       console.error(`Error checking trend for "${slug}":`, describeError(err));
       errors++;
     }

@@ -1,4 +1,4 @@
-import { callClaudeVision } from "./claude";
+import { callClaudeVision, rethrowIfClaudeUnavailable } from "./claude";
 
 interface PexelsPhoto {
   src: {
@@ -80,6 +80,7 @@ async function isImageClean(imageUrl: string): Promise<boolean> {
     const answer = await callClaudeVision(base64, mediaType, VISION_QUESTION, 10);
     return !answer.trim().toLowerCase().startsWith("yes");
   } catch (err) {
+    rethrowIfClaudeUnavailable(err);
     console.error("Error checking image for legible text:", err instanceof Error ? err.message : String(err));
     return true;
   }
@@ -113,7 +114,7 @@ async function pickCleanCandidate(query: string, usedImageUrls: Set<string>): Pr
 }
 
 /**
- * Best-effort — never throws. Tries each keyword phrase in order (most
+ * Best-effort — throws only when Claude itself is unavailable. Tries each keyword phrase in order (most
  * specific first), then falls back to the category name if every phrase
  * comes up empty — a very specific headline sometimes has no photo match
  * across either source; a category name almost always does. Returns null
@@ -138,6 +139,7 @@ export async function findStoryImage(
 
     return await pickCleanCandidate(category, usedImageUrls);
   } catch (err) {
+    rethrowIfClaudeUnavailable(err);
     console.error("Error searching for story image:", err instanceof Error ? err.message : String(err));
     return null;
   }
