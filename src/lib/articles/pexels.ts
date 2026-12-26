@@ -1,4 +1,4 @@
-import { callClaudeVision, rethrowIfClaudeUnavailable } from "./claude";
+import { callClaude, callClaudeVision, parseClaudeJson, rethrowIfClaudeUnavailable } from "./claude";
 
 interface PexelsPhoto {
   src: {
@@ -52,95 +52,176 @@ async function searchManyUnsplash(query: string, accessKey: string): Promise<str
   return data.results.map((p) => p.urls.regular);
 }
 
-const VISION_QUESTION =
-  "Does this photograph contain a legible sign, banner, placard, or other readable text/writing " +
-  "(for example a protest sign, a printed slogan, a storefront sign with a message, graffiti with words)? " +
-  "Answer with exactly one word: yes or no.";
+/** What the photo has to fit. */
+export interface PhotoStory {
+  title: string;
+  summary: string;
+  category: string;
+}
 
-/**
- * Downloads a candidate photo and asks Claude directly whether it contains
- * legible text/signage — a real content check, not a keyword match against
- * the stock library's own (possibly incomplete or differently-worded)
- * description. Motivated by a production case where a photo carried a
- * banner reading "Trump, Netanyahu = war criminals" on a contested story:
- * the image itself was taking a side regardless of how Pexels described it.
- * Fails "clean" (true) on any error — a photo we couldn't check shouldn't
- * block story generation entirely; the alternative (no photo at all) isn't
- * safer.
- */
-async function isImageClean(imageUrl: string): Promise<boolean> {
-  try {
-    const imgRes = await fetch(imageUrl);
-    if (!imgRes.ok) return true;
+/** Shared by the story-generation prompt and deriveImageKeywords, so both
+ * routes search the same way. Stock libraries hold very few real Israeli
+ * news photos: "police officer" returns Americans, while places and objects
+ * return something usable. */
+export const IMAGE_KEYWORD_RULES =
+  "Stock libraries have almost no real Israeli news photos, so prefer PLACES and OBJECTS over people: " +
+  "'Knesset building', 'Israel flag', 'courtroom gavel', 'police lights night', 'fuel pump'. " +
+  "Avoid phrases that would return people in uniform, protesters, or politicians, since those photos " +
+  "nearly always show another country. Never use a person's name. Every phrase must relate to the story's topic: " +
+  "a general city view or street is not enough. Make the last phrase a simple object or setting that is not tied to any country.";
 
-    const mediaType = imgRes.headers.get("content-type") ?? "image/jpeg";
-    const buffer = await imgRes.arrayBuffer();
-    const base64 = Buffer.from(buffer).toString("base64");
+/** Total photos inspected per story, across every phrase. Past this the
+ * story keeps its category icon: no photo beats a misleading one. */
+const MAX_VISION_CHECKS = 8;
+/** Stops one bad phrase from using up the whole allowance. */
+const MAX_CHECKS_PER_PHRASE = 3;
 
-    const answer = await callClaudeVision(base64, mediaType, VISION_QUESTION, 10);
-    return !answer.trim().toLowerCase().startsWith("yes");
-  } catch (err) {
-    rethrowIfClaudeUnavailable(err);
-    console.error("Error checking image for legible text:", err instanceof Error ? err.message : String(err));
-    return true;
-  }
+function buildVisionQuestion(story: PhotoStory): string {
+  return `You choose photos for an Israeli news app that presents both sides of each story neutrally. This is a generic stock photo, not a photo of the event. Could it illustrate the story below without misleading a reader?
+
+<story>
+Category: ${story.category}
+Title: ${story.title}
+Summary: ${story.summary}
+</story>
+
+The story takes place in Israel unless it says otherwise. Reject the photo if ANY of these is true:
+- It visibly belongs to the wrong country: uniforms, badges, flags, police cars, currency, licence plates, landmarks or distinctive architecture from a place the story is not about.
+- It shows a recognizable person's face prominently enough that a reader could take them for someone in the story.
+- It contains a legible slogan, banner, protest sign, graffiti or other readable message. Incidental tiny text is fine.
+- It takes a side, or makes a person or group look guilty, threatening or ridiculous.
+- It shows something more dramatic than the story reports, such as weapons, fire, injuries or destruction the story does not mention.
+- It shows a specific date, number or name that contradicts the story.
+- It has no link to the story's topic, such as a random skyline, street or building.
+
+A neutral place, object or symbol linked to the topic is enough; it does not need to show the event or explain the story. For Israeli politics or government stories, the Knesset, an Israeli flag or a ballot box is always a good enough link.
+
+Reply with exactly two lines:
+REASON: one short sentence in English
+VERDICT: accept or reject`;
 }
 
 /**
- * Picks the first candidate that's both unused (checked for free, no API
- * call) and clean of legible text/signage (checked via vision, one photo at
- * a time — only escalates to the next candidate if the current one fails
- * one of those checks, so the common case costs at most one vision call).
- * Pulls from both stock sources for this one query before the caller moves
- * on to a different query — a thin result from one source shouldn't force
- * a whole new (and more generic) search when the other source might still
- * have a good, unused match for the same query.
+ * Shows Claude the actual photo together with the story it would illustrate.
+ * The earlier check asked only about legible text (motivated by a banner
+ * reading "Trump, Netanyahu = war criminals"), so a US officer with a
+ * Portland badge passed on a story about Israel's police chief.
+ *
+ * Anything unclear counts as a rejection, including a failed download or an
+ * unparseable reply: the category icon is always a safe alternative.
  */
-async function pickCleanCandidate(query: string, usedImageUrls: Set<string>): Promise<string | null> {
+async function photoFitsStory(imageUrl: string, story: PhotoStory): Promise<boolean> {
+  try {
+    const imgRes = await fetch(imageUrl);
+    if (!imgRes.ok) return false;
+
+    const mediaType = imgRes.headers.get("content-type") ?? "image/jpeg";
+    const base64 = Buffer.from(await imgRes.arrayBuffer()).toString("base64");
+
+    const answer = await callClaudeVision(base64, mediaType, buildVisionQuestion(story), 150);
+    const accepted = /VERDICT:\W*accept\b/i.test(answer);
+    if (!accepted) {
+      const reason = answer.match(/REASON:\s*(.+)/i)?.[1] ?? "unclear reply";
+      console.log(`Photo rejected for "${story.title}": ${reason}`);
+    }
+    return accepted;
+  } catch (err) {
+    rethrowIfClaudeUnavailable(err);
+    console.error("Error checking photo against story:", err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+/** Both stock sources for one phrase, alternating between them so the few
+ * checks each phrase gets aren't all spent on one library. One source being
+ * down doesn't lose the other's results. */
+async function searchCandidates(query: string): Promise<string[]> {
   const pexelsKey = process.env.PEXELS_API_KEY;
   const unsplashKey = process.env.UNSPLASH_ACCESS_KEY;
 
-  const [pexelsCandidates, unsplashCandidates] = await Promise.all([
+  const settled = await Promise.allSettled([
     pexelsKey ? searchManyPexels(query, pexelsKey) : Promise.resolve([]),
     unsplashKey ? searchManyUnsplash(query, unsplashKey) : Promise.resolve([]),
   ]);
+  const [pexels, unsplash] = settled.map((result) => {
+    if (result.status === "fulfilled") return result.value;
+    console.error(`Photo search failed for "${query}":`, String(result.reason));
+    return [];
+  });
 
-  for (const candidate of [...pexelsCandidates, ...unsplashCandidates]) {
-    if (usedImageUrls.has(candidate)) continue;
-    if (await isImageClean(candidate)) return candidate;
+  const merged: string[] = [];
+  for (let i = 0; i < Math.max(pexels.length, unsplash.length); i++) {
+    if (pexels[i]) merged.push(pexels[i]);
+    if (unsplash[i]) merged.push(unsplash[i]);
   }
+  return merged;
+}
 
-  return null;
+/** English search phrases for a story that has none of its own (the
+ * backfill path). The stock indexes are effectively English-only: a Hebrew
+ * query returns unrelated photos rather than no match, which is how a
+ * bathroom photo once landed on a story about a soldier recognition ruling. */
+export async function deriveImageKeywords(story: PhotoStory): Promise<string[]> {
+  try {
+    const raw = await callClaude(
+      `Give 4 DISTINCT 2-5 word ENGLISH search phrases for finding a stock photo to illustrate this news story, best first. ${IMAGE_KEYWORD_RULES}
+
+Return ONLY a JSON array of 4 strings, always in English regardless of the story's language.
+
+Title: ${story.title}
+Summary: ${story.summary}`,
+      200,
+    );
+    const parsed = parseClaudeJson<unknown>(raw);
+    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string" && p.trim() !== "") : [];
+  } catch (err) {
+    rethrowIfClaudeUnavailable(err);
+    console.error("Error deriving image keywords:", err instanceof Error ? err.message : String(err));
+    return [];
+  }
+}
+
+/** Identifies a photo regardless of its query string: Unsplash adds
+ * per-search tracking parameters, so one photo has many URLs. */
+export function photoKey(url: string): string {
+  return url.split("?")[0];
 }
 
 /**
- * Best-effort — throws only when Claude itself is unavailable. Tries each keyword phrase in order (most
- * specific first), then falls back to the category name if every phrase
- * comes up empty — a very specific headline sometimes has no photo match
- * across either source; a category name almost always does. Returns null
- * if neither stock source has a key configured, or everything fails.
+ * Best-effort: throws only when Claude itself is unavailable. Tries each
+ * phrase in order and returns the first unused photo that fits the story, or
+ * null, in which case the app shows the category icon. There is deliberately
+ * no category-name fallback search: "Politics" says nothing about the story.
  *
- * usedImageUrls is the set of image URLs already assigned to other live
- * stories — candidates already in that set are skipped so two different
- * stories don't end up with the same photo.
+ * usedPhotos holds the photoKey of every photo on another live story, so two
+ * stories don't end up with the same one. This function adds its pick itself,
+ * reserving each candidate before the (slow) check so that concurrent callers
+ * sharing the set can't both choose it.
  */
 export async function findStoryImage(
   keywordPhrases: string[],
-  category: string,
-  usedImageUrls: Set<string>,
+  story: PhotoStory,
+  usedPhotos: Set<string>,
 ): Promise<string | null> {
   if (!process.env.PEXELS_API_KEY && !process.env.UNSPLASH_ACCESS_KEY) return null;
 
-  try {
-    for (const phrase of keywordPhrases) {
-      const found = await pickCleanCandidate(phrase, usedImageUrls);
-      if (found) return found;
-    }
+  const tried = new Set<string>();
 
-    return await pickCleanCandidate(category, usedImageUrls);
-  } catch (err) {
-    rethrowIfClaudeUnavailable(err);
-    console.error("Error searching for story image:", err instanceof Error ? err.message : String(err));
-    return null;
+  for (const phrase of keywordPhrases) {
+    let checksForPhrase = 0;
+    for (const candidate of await searchCandidates(phrase)) {
+      if (tried.size >= MAX_VISION_CHECKS) return null;
+      if (checksForPhrase >= MAX_CHECKS_PER_PHRASE) break;
+      const key = photoKey(candidate);
+      if (usedPhotos.has(key) || tried.has(key)) continue;
+
+      tried.add(key);
+      usedPhotos.add(key);
+      checksForPhrase++;
+      if (await photoFitsStory(candidate, story)) return candidate;
+      usedPhotos.delete(key);
+    }
   }
+
+  return null;
 }

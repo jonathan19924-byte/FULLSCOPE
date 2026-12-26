@@ -1,6 +1,6 @@
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { ClaudeUnavailableError, callClaude, parseClaudeJson, rethrowIfClaudeUnavailable } from "./claude";
-import { findStoryImage } from "./pexels";
+import { deriveImageKeywords, findStoryImage, IMAGE_KEYWORD_RULES, photoKey } from "./pexels";
 import { fetchEntityContext, type EntitySummary } from "./wikipedia";
 import { embedText, embedTexts, embedQuery, toPgVectorLiteral } from "./voyage";
 import { sendPipelineFailureEmail, sendPipelineSummaryEmail } from "../notifications/email";
@@ -391,7 +391,7 @@ Return ONLY valid JSON with this exact structure:
   "key_differences_cause": "One sentence explaining why people disagree on the cause",
   "key_differences_impact": "One sentence explaining why people disagree on the impact",
   "sources": "comma separated list of source names used",
-  "image_keywords": ["2-4 DISTINCT 2-5 word phrases in ENGLISH (regardless of what language the rest of this response is in), each describing a different concrete, photographable visual scene for this story — e.g. ['soldier military funeral', 'IDF honor guard ceremony', 'grieving family cemetery']. Give genuinely different angles/scenes, not just synonyms of the same phrase — each is tried in turn against stock photo libraries, which only understand English, so every phrase must always be English even when everything else is Hebrew."],
+  "image_keywords": ["4 DISTINCT 2-5 word phrases in ENGLISH (regardless of what language the rest of this response is in), best first, each a stock-photo search for a different scene that could illustrate this story. ${IMAGE_KEYWORD_RULES} Every phrase must be English even when everything else is Hebrew, because the photo libraries only understand English."],
   "location_name": "the single most specific real-world place this story is genuinely centered on — a city, town, region, or named landmark (e.g. 'Khan Younis', 'the Knesset', 'Ashkelon'). Empty string if the story isn't tied to one specific place — a story about national policy, an election, or a court ruling with no single physical location does NOT qualify just because a country was mentioned. This is used to link out to a map, so only fill it in when a reader would genuinely want to see where this happened."
 }${LOCALE === "he" ? HEBREW_OUTPUT_INSTRUCTION : ""}`;
 }
@@ -847,28 +847,13 @@ async function dedupeStories(
   return { mergedCount: removed.length, removed };
 }
 
-/** Stories generated before `image_keywords` existed (or Hebrew stories from
- * before this fix) have no English search phrase to fall back on — this
- * derives one from the title+summary with a small, cheap Claude call.
- * Pexels' index is effectively English-only, so searching with a Hebrew (or
- * any non-English) title directly tends to return unrelated results rather
- * than a clean "no match" — this is what caused e.g. a bathroom photo on a
- * story about a soldier recognition ruling. */
-async function deriveImageKeywords(title: string, summary: string): Promise<string | null> {
-  try {
-    const prompt = `Give a short (2-5 word) ENGLISH phrase describing a concrete, photographable visual scene for this news story — e.g. "soldier military funeral", "wildfire forest smoke", "stock market trading floor". Respond with ONLY the phrase, no punctuation, no quotes, no explanation, always in English regardless of the story's language.
-
-Title: ${title}
-Summary: ${summary}`;
-    const raw = await callClaude(prompt, 30);
-    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
-    return cleaned || null;
-  } catch (err) {
-    rethrowIfClaudeUnavailable(err);
-    console.error("Error deriving image keywords:", describeError(err));
-    return null;
-  }
-}
+/** Automatic photo retries stop once a story is this old. Runs are 3 hours
+ * apart, so a story gets about two more attempts, enough to ride out a
+ * stock-library or Claude hiccup. Without a limit, a story no stock photo
+ * fits would pay for a full round of vision checks on every run forever. */
+const IMAGE_RETRY_MAX_AGE_HOURS = 7;
+/** Skips stories from the current run, which have just had their attempt. */
+const IMAGE_RETRY_MIN_AGE_HOURS = 1;
 
 /** Backfills a photo for any story that doesn't have one yet — covers
  * stories generated before Pexels was wired in, and any story where the
@@ -880,12 +865,21 @@ Summary: ${summary}`;
  * on top of every other run, every day. That sequential cost was a real
  * contributor to process-articles.yml exceeding its GitHub Actions
  * timeout. */
-async function backfillMissingImages(supabase: SupabaseAdmin): Promise<number> {
-  const { data: rows, error } = await supabase
+async function backfillMissingImages(supabase: SupabaseAdmin, { allAges = false } = {}): Promise<number> {
+  let query = supabase
     .from("stories")
     .select("id, title, summary, category")
     .is("image_url", null)
     .is("archived_at", null);
+
+  if (!allAges) {
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+    query = query
+      .gte("generated_at", hoursAgo(IMAGE_RETRY_MAX_AGE_HOURS))
+      .lte("generated_at", hoursAgo(IMAGE_RETRY_MIN_AGE_HOURS));
+  }
+
+  const { data: rows, error } = await query;
 
   if (error) {
     console.error("Error fetching stories missing images:", error.message);
@@ -893,19 +887,12 @@ async function backfillMissingImages(supabase: SupabaseAdmin): Promise<number> {
   }
   if (!rows || rows.length === 0) return 0;
 
-  // Shared across the concurrent map below — since these run concurrently,
-  // two backfills in the same batch could both pass the duplicate check
-  // before either adds its pick, so this only reliably avoids collisions
-  // with already-live stories, not with each other. Acceptable for a
-  // best-effort backfill path.
-  const usedImageUrls = await fetchUsedImageUrls(supabase);
+  const usedPhotos = await fetchUsedPhotos(supabase);
 
   const results = await Promise.all(
     rows.map(async (row) => {
-      const keywords = await deriveImageKeywords(row.title, row.summary);
-      const imageUrl = await findStoryImage(keywords ? [keywords] : [row.title], row.category, usedImageUrls);
+      const imageUrl = await findStoryImage(await deriveImageKeywords(row), row, usedPhotos);
       if (!imageUrl) return false;
-      usedImageUrls.add(imageUrl);
 
       const { error: updateError } = await supabase
         .from("stories")
@@ -931,7 +918,7 @@ async function backfillMissingImages(supabase: SupabaseAdmin): Promise<number> {
  * while) without re-running the full daily pipeline. */
 export async function backfillImagesOnly(): Promise<number> {
   const supabase = createProcessingClient();
-  return backfillMissingImages(supabase);
+  return backfillMissingImages(supabase, { allAges: true });
 }
 
 /** One-time backfill for stories generated before embeddings existed
@@ -1041,9 +1028,9 @@ async function fetchUnprocessedArticles(supabase: SupabaseAdmin): Promise<RawArt
   return bySource.flat();
 }
 
-/** Image URLs already assigned to other live stories, so a new pick can
+/** Photos (as photoKey) already assigned to other live stories, so a new pick can
  * avoid handing two different stories the same photo. */
-async function fetchUsedImageUrls(supabase: SupabaseAdmin): Promise<Set<string>> {
+async function fetchUsedPhotos(supabase: SupabaseAdmin): Promise<Set<string>> {
   const { data, error } = await supabase
     .from("stories")
     .select("image_url")
@@ -1055,7 +1042,7 @@ async function fetchUsedImageUrls(supabase: SupabaseAdmin): Promise<Set<string>>
     return new Set();
   }
 
-  return new Set((data ?? []).map((row) => row.image_url).filter((url): url is string => Boolean(url)));
+  return new Set((data ?? []).map((row) => row.image_url).filter((url): url is string => Boolean(url)).map(photoKey));
 }
 
 async function runProcessArticles(): Promise<ProcessArticlesResult> {
@@ -1068,7 +1055,7 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
   const updatedStories: { title: string; note: string }[] = [];
   const removedStories: { title: string }[] = [];
 
-  const usedImageUrls = await fetchUsedImageUrls(supabase);
+  const usedPhotos = await fetchUsedPhotos(supabase);
   const unprocessed = await fetchUnprocessedArticles(supabase);
 
   {
@@ -1231,11 +1218,10 @@ async function runProcessArticles(): Promise<ProcessArticlesResult> {
           const storySources = story.sources || fallbackSources;
 
           const imageUrl = await findStoryImage(
-            story.image_keywords?.length ? story.image_keywords : [story.title],
-            story.category,
-            usedImageUrls,
+            story.image_keywords?.length ? story.image_keywords : await deriveImageKeywords(story),
+            story,
+            usedPhotos,
           );
-          if (imageUrl) usedImageUrls.add(imageUrl);
 
           // Best-effort background context (see wikipedia.ts): only touches
           // what_happened, and only when a Wikipedia match actually came
